@@ -1544,6 +1544,331 @@ class TestGeminiFusionStrategy(unittest.TestCase):
             ['INFO:bisect_kit.strategy:[Simulation] Hello World'],
         )
 
+    def _make_concluded_strategy(
+        self,
+        num_revs: int,
+        concluded_rev: str | None,
+        *,
+        oracle=None,
+        observation=None,
+        confidence: float = 0.999,
+        future_build_tree: dict | None = None,
+    ):
+        rev_info = [core.RevInfo(str(i)) for i in range(num_revs)]
+        mock_agent = mock.MagicMock()
+        mock_agent.next.return_value = None
+        mock_agent.get_result.return_value = concluded_rev
+        mock_agent.future_build_tree = (
+            future_build_tree if future_build_tree is not None else {}
+        )
+        with mock.patch(
+            'bisect_kit.gemini_bisect.gemini_util.BisectAgent',
+            return_value=mock_agent,
+        ):
+            bsearch = strategy.GeminiFusionStrategy(
+                rev_info,
+                confidence=confidence,
+                oracle=oracle,
+                observation=observation,
+                term_map=self.term_map,
+                enable_gemini=True,
+                test_name='my_test',
+                source_root='my_root',
+                endpoint_verification=False,
+            )
+        bsearch.add_sample(0, 'old')
+        bsearch.add_sample(num_revs - 1, 'new')
+        self.assertEqual(bsearch.state, bsearch.STARTED)
+        return bsearch, mock_agent
+
+    def test_confirmation_batches_c_minus_1_and_c_with_single_switch(self):
+        for last_loaded in (149, 150):
+            with self.subTest(last_loaded=last_loaded):
+                bsearch, mock_agent = self._make_concluded_strategy(
+                    200, '150', oracle=(0.125, 0.875), confidence=0.999
+                )
+                if last_loaded == 149:
+                    bsearch.add_sample(150, 'new')
+                    bsearch.add_sample(149, 'old')
+                else:
+                    bsearch.add_sample(149, 'old')
+                    bsearch.add_sample(150, 'new')
+
+                self.assertFalse(bsearch.is_done())
+                prev_idx = last_loaded
+                tested = []
+                switches = 0
+                while not bsearch.is_done():
+                    cost_table = [
+                        (60.0, 30.0) if i == prev_idx else (300.0, 270.0)
+                        for i in range(200)
+                    ]
+                    idx = bsearch.next_idx(cost_table=cost_table)
+                    tested.append(idx)
+                    if idx != prev_idx:
+                        switches += 1
+                    bsearch.add_sample(idx, 'new' if idx >= 150 else 'old')
+                    prev_idx = idx
+                    self.assertLess(len(tested), 30)
+
+                self.assertEqual(bsearch.get_best_guess(), 150)
+                self.assertEqual(set(tested), {149, 150})
+                self.assertEqual(switches, 1)
+                self.assertEqual(tested[0], last_loaded)
+                # Gemini next() should only be called once (when discovering conclusion).
+                self.assertEqual(mock_agent.next.call_count, 1)
+
+    def test_confirmation_with_dynamic_observation(self):
+        bsearch, _ = self._make_concluded_strategy(
+            200, '150', observation='old=3/30,new=27/30', confidence=0.999
+        )
+        bsearch.add_sample(150, 'new')
+        bsearch.add_sample(149, 'old')
+        self.assertFalse(bsearch.is_done())
+
+        prev_idx = 149
+        tested = []
+        switches = 0
+        while not bsearch.is_done():
+            idx = bsearch.next_idx()
+            tested.append(idx)
+            if idx != prev_idx:
+                switches += 1
+            bsearch.add_sample(idx, 'new' if idx >= 150 else 'old')
+            prev_idx = idx
+            self.assertLess(len(tested), 30)
+
+        self.assertEqual(bsearch.get_best_guess(), 150)
+        self.assertEqual(set(tested), {149, 150})
+        self.assertEqual(switches, 1)
+
+    def test_confirmation_skips_zero_tail_sides(self):
+        # One-sided noise: old_p=0.0 => single NEW at c rules out all i > c.
+        bsearch, _ = self._make_concluded_strategy(
+            100, '60', oracle=(0.0, 0.8), confidence=0.999
+        )
+        bsearch.add_sample(60, 'new')
+        bsearch.add_sample(59, 'old')
+        tested = []
+        while not bsearch.is_done():
+            idx = bsearch.next_idx()
+            tested.append(idx)
+            bsearch.add_sample(idx, 'new' if idx >= 60 else 'old')
+            self.assertLess(len(tested), 30)
+        self.assertEqual(set(tested), {59})
+        self.assertEqual(bsearch.get_best_guess(), 60)
+
+        # Boundary culprit c == old_idx + 1 (1): P_left is 0, only test c.
+        bsearch_left, _ = self._make_concluded_strategy(
+            100, '1', oracle=(0.125, 0.875), confidence=0.999
+        )
+        bsearch_left.add_sample(1, 'new')
+        tested_left = []
+        while not bsearch_left.is_done():
+            idx = bsearch_left.next_idx()
+            tested_left.append(idx)
+            bsearch_left.add_sample(idx, 'new')
+            self.assertLess(len(tested_left), 30)
+        self.assertEqual(set(tested_left), {1})
+        self.assertEqual(bsearch_left.get_best_guess(), 1)
+
+        # Boundary culprit c == new_idx (99): P_right is 0, only test c-1.
+        bsearch_right, _ = self._make_concluded_strategy(
+            100, '99', oracle=(0.125, 0.875), confidence=0.999
+        )
+        bsearch_right.add_sample(98, 'old')
+        tested_right = []
+        while not bsearch_right.is_done():
+            idx = bsearch_right.next_idx()
+            tested_right.append(idx)
+            bsearch_right.add_sample(idx, 'old')
+            self.assertLess(len(tested_right), 30)
+        self.assertEqual(set(tested_right), {98})
+        self.assertEqual(bsearch_right.get_best_guess(), 99)
+
+    def test_confirmation_tolerates_single_flake(self):
+        bsearch, _ = self._make_concluded_strategy(
+            200, '150', oracle=(0.125, 0.875), confidence=0.999
+        )
+        bsearch.add_sample(150, 'new')
+        bsearch.add_sample(149, 'old')
+
+        # First confirmation run on 149 hits a single unlucky flake ('new').
+        idx = bsearch.next_idx()
+        self.assertEqual(idx, 149)
+        bsearch.add_sample(149, 'new')
+
+        # Should NOT abort confirmation; should keep testing {149, 150}.
+        tested = [idx]
+        while not bsearch.is_done():
+            idx = bsearch.next_idx()
+            tested.append(idx)
+            bsearch.add_sample(idx, 'new' if idx >= 150 else 'old')
+            self.assertLess(len(tested), 40)
+
+        self.assertFalse(bsearch._confirm_aborted)
+        self.assertEqual(set(tested), {149, 150})
+        self.assertEqual(bsearch.get_best_guess(), 150)
+
+    def test_confirmation_aborts_when_gemini_wrong_earlier_culprit(self):
+        # Gemini wrongly concludes 150 when true culprit is 50 (so 149 is NEW).
+        bsearch, _ = self._make_concluded_strategy(
+            200, '150', oracle=(0.125, 0.875), confidence=0.999
+        )
+        bsearch.add_sample(150, 'new')
+        bsearch.add_sample(149, 'old')
+
+        steps = 0
+        while not bsearch.is_done():
+            idx = bsearch.next_idx()
+            bsearch.add_sample(idx, 'new' if idx >= 50 else 'old')
+            steps += 1
+            self.assertLess(steps, 60)
+
+        self.assertTrue(bsearch._confirm_aborted)
+        self.assertIsNone(bsearch._confirm_culprit_idx)
+        self.assertEqual(bsearch.get_best_guess(), 50)
+
+    def test_confirmation_aborts_when_gemini_wrong_later_culprit(self):
+        # Gemini wrongly concludes 150 when true culprit is 180 (so 150 is OLD).
+        bsearch, _ = self._make_concluded_strategy(
+            200, '150', oracle=(0.125, 0.875), confidence=0.999
+        )
+        bsearch.add_sample(149, 'old')
+        bsearch.add_sample(150, 'new')
+
+        steps = 0
+        while not bsearch.is_done():
+            idx = bsearch.next_idx()
+            bsearch.add_sample(idx, 'new' if idx >= 180 else 'old')
+            steps += 1
+            self.assertLess(steps, 60)
+
+        self.assertTrue(bsearch._confirm_aborted)
+        self.assertIsNone(bsearch._confirm_culprit_idx)
+        self.assertEqual(bsearch.get_best_guess(), 180)
+
+    def test_confirmation_aborts_on_persistent_skip(self):
+        bsearch, _ = self._make_concluded_strategy(
+            20, '10', oracle=(0.125, 0.875), confidence=0.999
+        )
+        bsearch.add_sample(10, 'new')
+        for _ in range(strategy.SKIP_FOREVER):
+            bsearch.add_sample(9, 'skip')
+
+        # Confirmation should abort because rev 9 is persistently skipped.
+        idx = bsearch.next_idx()
+        self.assertTrue(bsearch._confirm_aborted)
+        self.assertIsNone(bsearch._confirm_culprit_idx)
+        self.assertNotEqual(idx, 9)
+
+    def test_confirmation_rejects_invalid_or_out_of_range_conclusion(self):
+        for bad_rev in ('0', 'nonexistent'):
+            with self.subTest(bad_rev=bad_rev):
+                bsearch, _ = self._make_concluded_strategy(
+                    20, bad_rev, oracle=(0.125, 0.875), confidence=0.999
+                )
+                idx = bsearch.next_idx()
+                self.assertTrue(bsearch._confirm_aborted)
+                self.assertIsNone(bsearch._confirm_culprit_idx)
+                self.assertGreater(idx, 0)
+                self.assertLess(idx, 20)
+
+    def test_future_switch_indexes_in_confirmation_mode(self):
+        stale_tree = {
+            'PASS': {'next_revision': '175', 'confidence': 0.5},
+            'FAIL': {'next_revision': '50', 'confidence': 0.5},
+        }
+        bsearch, _ = self._make_concluded_strategy(
+            200,
+            '150',
+            oracle=(0.125, 0.875),
+            confidence=0.999,
+            future_build_tree=stale_tree,
+        )
+        bsearch.add_sample(150, 'new')
+        bsearch.add_sample(149, 'old')
+
+        def cost_func(prev_idx):
+            return [
+                (60.0, 30.0) if i == prev_idx else (300.0, 270.0)
+                for i in range(200)
+            ]
+
+        # Enter confirmation mode via next_idx.
+        self.assertEqual(bsearch.next_idx(cost_table=cost_func(149)), 149)
+
+        # Depth 0 returns only the immediate confirmation revision (149).
+        self.assertEqual(
+            bsearch.future_switch_indexes(
+                cost_func=cost_func, depth=0, prev_idx=149
+            ),
+            [149],
+        )
+        # Depth >= 1 returns both {c-1, c} and ignores stale future_build_tree.
+        self.assertEqual(
+            bsearch.future_switch_indexes(
+                cost_func=cost_func, depth=2, prev_idx=149
+            ),
+            [149, 150],
+        )
+
+        # Once 149's tail is satisfied, future_switch_indexes only suggests [150].
+        for _ in range(6):
+            bsearch.add_sample(149, 'old')
+        self.assertEqual(
+            bsearch.future_switch_indexes(
+                cost_func=cost_func, depth=2, prev_idx=149
+            ),
+            [150],
+        )
+
+        # If confirmation aborts (150 repeatedly passes), falls back to math model
+        # rather than stale future_build_tree.
+        for _ in range(4):
+            bsearch.add_sample(150, 'old')
+        fallback_indexes = bsearch.future_switch_indexes(
+            cost_func=cost_func, depth=1, prev_idx=150
+        )
+        self.assertTrue(bsearch._confirm_aborted)
+        self.assertNotIn(50, fallback_indexes)
+        self.assertTrue(all(i >= 150 for i in fallback_indexes))
+
+    def test_detect_current_confirm_idx_explicit_prev_idx_outside_pair(self):
+        bsearch, _ = self._make_concluded_strategy(
+            200, '150', oracle=(0.125, 0.875), confidence=0.999
+        )
+        bsearch.add_sample(149, 'old')
+        bsearch.add_sample(150, 'new')
+        self.assertEqual(bsearch._last_sample_idx, 150)
+
+        # Explicit prev_idx outside {149, 150} should not fall back to stale _last_sample_idx.
+        self.assertIsNone(
+            bsearch._detect_current_confirm_idx(
+                150, cost_table=None, prev_idx=100
+            )
+        )
+        self.assertEqual(
+            bsearch._detect_current_confirm_idx(
+                150, cost_table=None, prev_idx=149
+            ),
+            149,
+        )
+        self.assertEqual(
+            bsearch._detect_current_confirm_idx(
+                150, cost_table=None, prev_idx=None
+            ),
+            150,
+        )
+
+        # With prev_idx=100 and no cost_table, depth=0 picks larger tail (149), not stale 150.
+        self.assertEqual(
+            bsearch.future_switch_indexes(
+                cost_func=lambda _: None, depth=0, prev_idx=100
+            ),
+            [149],
+        )
+
 
 class TestBisectAgent(unittest.TestCase):
     """Test BisectAgent class."""

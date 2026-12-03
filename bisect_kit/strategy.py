@@ -1669,6 +1669,31 @@ class NoisyBinarySearch:
 
 GEMINI_BASIC_MAX_FLAKE_RATE = 0.2
 
+# Likelihood-ratio threshold for aborting Gemini culprit confirmation when
+# observations at culprit-1 or culprit contradict Gemini's conclusion.
+GEMINI_CONFIRM_ABORT_LR = 20.0
+
+
+def _log_likelihood_ratio(
+    n_contra: int,
+    p_alt_contra: float,
+    p_hyp_contra: float,
+    n_support: int,
+    p_alt_support: float,
+    p_hyp_support: float,
+) -> float:
+    """Computes log(P(data | alternative) / P(data | hypothesis))."""
+    if n_contra and p_hyp_contra <= 0.0:
+        return float('inf')
+    if n_support and p_alt_support <= 0.0:
+        return float('-inf')
+    log_lr = 0.0
+    if n_contra > 0:
+        log_lr += n_contra * math.log(p_alt_contra / p_hyp_contra)
+    if n_support > 0:
+        log_lr += n_support * math.log(p_alt_support / p_hyp_support)
+    return log_lr
+
 
 def is_too_flaky_for_gemini_basic(
     observation: str | None,
@@ -1717,8 +1742,11 @@ class GeminiFusionStrategy(NoisyBinarySearch):
 
         # Initialize gemini agent
         self.gemini = None
+        self._gemini_waiting_result: dict[str, typing.Any] = {}
+        self._confirm_culprit_idx: int | None = None
+        self._confirm_aborted: bool = False
+        self._last_sample_idx: int | None = None
         if enable_gemini:
-            self._gemini_waiting_result = {}
             term_old = self.term_map['old']
             term_new = self.term_map['new']
             self.gemini = gemini_util.BisectAgent(
@@ -1740,6 +1768,205 @@ class GeminiFusionStrategy(NoisyBinarySearch):
             if r.rev == rev:
                 return idx
         raise ValueError(f"Revision {rev} not found in rev_info")
+
+    def _maybe_start_confirmation(self):
+        """Enters {c-1, c} confirmation mode if Gemini has concluded a culprit."""
+        if (
+            not self.gemini
+            or self._confirm_culprit_idx is not None
+            or self._confirm_aborted
+        ):
+            return
+        concluded_rev = self.gemini.get_result()
+        if not isinstance(concluded_rev, str):
+            return
+        try:
+            c_idx = self._rev_to_idx(concluded_rev)
+        except ValueError:
+            self.logger.warning(
+                'Gemini concluded unknown rev %r; falling back to math model',
+                concluded_rev,
+            )
+            self._confirm_aborted = True
+            return
+        if not self.old_idx < c_idx <= self.new_idx:
+            self.logger.warning(
+                'Gemini concluded out-of-range rev %s (idx=%d); '
+                'falling back to math model',
+                concluded_rev,
+                c_idx,
+            )
+            self._confirm_aborted = True
+            return
+        self._confirm_culprit_idx = c_idx
+        self.logger.info(
+            'Gemini concluded %s (idx=%d, prob=%.4f%%); '
+            'entering culprit confirmation mode',
+            concluded_rev,
+            c_idx,
+            (self.prob[c_idx] * 100.0) if self.prob else 0.0,
+        )
+
+    def _should_abort_confirmation(self, c_idx: int) -> bool:
+        """Checks whether observations contradict confirming c_idx as culprit."""
+        assert self.prob is not None
+        if self.prob[c_idx] <= 0.0:
+            self.logger.info(
+                'Aborting confirmation for %s: probability dropped to 0',
+                self.rev_info[c_idx].rev,
+            )
+            return True
+
+        # Abort if either boundary commit is persistently skipped with no valid runs.
+        for idx in (c_idx - 1, c_idx):
+            info = self.rev_info[idx]
+            if info['old'] + info['new'] == 0 and info['skip'] >= SKIP_FOREVER:
+                self.logger.info(
+                    'Aborting confirmation for %s: rev %s skipped %d times',
+                    self.rev_info[c_idx].rev,
+                    info.rev,
+                    info['skip'],
+                )
+                return True
+
+        abort_log_lr = math.log(GEMINI_CONFIRM_ABORT_LR)
+        p_left = sum(self.prob[:c_idx])
+        p_right = sum(self.prob[c_idx + 1 :])
+
+        # Check local likelihood ratio at c_idx - 1 (hypothesized OLD vs alt NEW).
+        if p_left > 0.0:
+            left_info = self.rev_info[c_idx - 1]
+            left_log_lr = _log_likelihood_ratio(
+                n_contra=left_info['new'],
+                p_alt_contra=self.new_p,
+                p_hyp_contra=self.old_p,
+                n_support=left_info['old'],
+                p_alt_support=1.0 - self.new_p,
+                p_hyp_support=1.0 - self.old_p,
+            )
+            if left_log_lr > abort_log_lr:
+                self.logger.info(
+                    'Aborting confirmation for %s: rev %s observations '
+                    '(%d old, %d new) contradict OLD (log_lr=%.2f)',
+                    self.rev_info[c_idx].rev,
+                    left_info.rev,
+                    left_info['old'],
+                    left_info['new'],
+                    left_log_lr,
+                )
+                return True
+
+        # Check local likelihood ratio at c_idx (hypothesized NEW vs alt OLD).
+        if p_right > 0.0:
+            right_info = self.rev_info[c_idx]
+            right_log_lr = _log_likelihood_ratio(
+                n_contra=right_info['old'],
+                p_alt_contra=1.0 - self.old_p,
+                p_hyp_contra=1.0 - self.new_p,
+                n_support=right_info['new'],
+                p_alt_support=self.old_p,
+                p_hyp_support=self.new_p,
+            )
+            if right_log_lr > abort_log_lr:
+                self.logger.info(
+                    'Aborting confirmation for %s: rev %s observations '
+                    '(%d old, %d new) contradict NEW (log_lr=%.2f)',
+                    right_info.rev,
+                    right_info.rev,
+                    right_info['old'],
+                    right_info['new'],
+                    right_log_lr,
+                )
+                return True
+
+        return False
+
+    def _confirmation_needs(
+        self, c_idx: int
+    ) -> tuple[bool, bool, float, float]:
+        """Computes which sides of {c_idx - 1, c_idx} still need confirmation."""
+        assert self.prob is not None
+        p_c = self.prob[c_idx]
+        assert p_c > 0.0
+        left_ratio = sum(self.prob[:c_idx]) / p_c
+        right_ratio = sum(self.prob[c_idx + 1 :]) / p_c
+        if self.confidence >= 1.0:
+            eps_odds = 0.0
+        else:
+            eps_odds = (1.0 - self.confidence) / self.confidence
+        half_eps = eps_odds / 2.0
+        left_target = max(half_eps, eps_odds - right_ratio)
+        right_target = max(half_eps, eps_odds - left_ratio)
+        left_need = left_ratio > 0.0 and left_ratio >= left_target
+        right_need = right_ratio > 0.0 and right_ratio >= right_target
+        return left_need, right_need, left_ratio, right_ratio
+
+    def _detect_current_confirm_idx(
+        self,
+        c_idx: int,
+        cost_table=None,
+        prev_idx: int | None = None,
+    ) -> int | None:
+        """Determines which of {c_idx - 1, c_idx} is currently loaded on DUT."""
+        if cost_table is not None:
+            left_cost = sum(cost_table[c_idx - 1])
+            right_cost = sum(cost_table[c_idx])
+            if left_cost < right_cost:
+                return c_idx - 1
+            if right_cost < left_cost:
+                return c_idx
+            return None
+        if prev_idx is not None:
+            return prev_idx if prev_idx in (c_idx - 1, c_idx) else None
+        if self._last_sample_idx in (c_idx - 1, c_idx):
+            return self._last_sample_idx
+        return None
+
+    def _next_idx_for_confirmation(
+        self,
+        cost_table=None,
+        prev_idx: int | None = None,
+    ) -> int | None:
+        """Returns the next index in {c-1, c} to confirm Gemini's conclusion."""
+        c_idx = self._confirm_culprit_idx
+        if c_idx is None:
+            return None
+
+        if self._should_abort_confirmation(c_idx):
+            self._confirm_culprit_idx = None
+            self._confirm_aborted = True
+            return None
+
+        left_need, right_need, left_ratio, right_ratio = (
+            self._confirmation_needs(c_idx)
+        )
+        current_idx = self._detect_current_confirm_idx(
+            c_idx, cost_table=cost_table, prev_idx=prev_idx
+        )
+
+        # Stay on the currently loaded revision until its tail ratio meets target
+        # so we minimize expensive build/deploy switches.
+        if current_idx == c_idx - 1 and left_need:
+            return c_idx - 1
+        if current_idx == c_idx and right_need:
+            return c_idx
+        if left_need and not right_need:
+            return c_idx - 1
+        if right_need and not left_need:
+            return c_idx
+        if left_need and right_need:
+            return c_idx - 1 if left_ratio >= right_ratio else c_idx
+
+        # Boundary case when prob[c] == confidence within float precision.
+        if left_ratio > 0.0 and right_ratio > 0.0:
+            if current_idx in (c_idx - 1, c_idx):
+                return current_idx
+            return c_idx - 1 if left_ratio >= right_ratio else c_idx
+        if left_ratio > 0.0:
+            return c_idx - 1
+        if right_ratio > 0.0:
+            return c_idx
+        return None
 
     def _update_gemini_stats(self, cost_table=None, cost_func=None):
         if not self.gemini:
@@ -1786,6 +2013,10 @@ class GeminiFusionStrategy(NoisyBinarySearch):
     def add_sample(self, idx, status=None, **kwargs):
         sample = {"status": status, **kwargs}
         super().add_sample(idx, status, **kwargs)
+        if sample['status'] == 'skip':
+            self._last_sample_idx = None
+        else:
+            self._last_sample_idx = idx
 
         if self.gemini:
             reason = kwargs.get('reason')
@@ -1847,28 +2078,38 @@ class GeminiFusionStrategy(NoisyBinarySearch):
             return self._rev_to_idx(list(self._gemini_waiting_result.keys())[0])
 
         if self.gemini and not self.is_done():
-            self._update_gemini_stats(
-                cost_table=cost_table, cost_func=cost_func
-            )
-            try:
-                gemini_reasoning = self.gemini.next(
-                    list(self._gemini_waiting_result.values() or [None])[0]
+            if self._confirm_culprit_idx is None and not self._confirm_aborted:
+                self._update_gemini_stats(
+                    cost_table=cost_table, cost_func=cost_func
                 )
-            except Exception as e:  # pylint: disable=broad-except
-                self.logger.warning(
-                    'Gemini agent failed in next(), fallback to math model: %s',
-                    e,
-                    exc_info=True,
-                )
-                # TODO(b/527740259): support agent recovery
-                self.gemini = None
-                gemini_reasoning = None
+                try:
+                    gemini_reasoning = self.gemini.next(
+                        list(self._gemini_waiting_result.values() or [None])[0]
+                    )
+                except Exception as e:  # pylint: disable=broad-except
+                    self.logger.warning(
+                        'Gemini agent failed in next(), fallback to math model: %s',
+                        e,
+                        exc_info=True,
+                    )
+                    # TODO(b/527740259): support agent recovery
+                    self.gemini = None
+                    gemini_reasoning = None
 
-            self._gemini_waiting_result = {}
-            if gemini_reasoning:
-                self._gemini_waiting_result = {gemini_reasoning: None}
-                self.logger.info('Gemini suggested %s', gemini_reasoning)
-                return self._rev_to_idx(gemini_reasoning)
+                self._gemini_waiting_result = {}
+                if gemini_reasoning:
+                    self._gemini_waiting_result = {gemini_reasoning: None}
+                    self.logger.info('Gemini suggested %s', gemini_reasoning)
+                    return self._rev_to_idx(gemini_reasoning)
+
+                self._maybe_start_confirmation()
+
+            if self._confirm_culprit_idx is not None:
+                confirm_idx = self._next_idx_for_confirmation(
+                    cost_table=cost_table
+                )
+                if confirm_idx is not None:
+                    return confirm_idx
 
         return self._next_idx_by_utility(
             self.old_p, self.new_p, self.prob, cost_table
@@ -1885,13 +2126,63 @@ class GeminiFusionStrategy(NoisyBinarySearch):
         possible_status: tuple[str, ...] | list[str] = ('old', 'new'),
     ) -> list[int]:
         """Returns candidate revision indices that may need to be tested up to `depth` levels."""
-        if not self.gemini or self.is_done():
+        if depth < 0:
+            return []
+
+        if not self.gemini or self.is_done() or self._confirm_aborted:
             return super().future_switch_indexes(
                 cost_func=cost_func,
                 depth=depth,
                 prev_idx=prev_idx,
                 possible_status=possible_status,
             )
+
+        if (
+            self.state == self.STARTED
+            and not self._gemini_waiting_result
+            and self._confirm_culprit_idx is None
+        ):
+            self._maybe_start_confirmation()
+
+        if self._confirm_aborted:
+            return super().future_switch_indexes(
+                cost_func=cost_func,
+                depth=depth,
+                prev_idx=prev_idx,
+                possible_status=possible_status,
+            )
+
+        if self._confirm_culprit_idx is not None:
+            c_idx = self._confirm_culprit_idx
+            if self._should_abort_confirmation(c_idx):
+                self._confirm_culprit_idx = None
+                self._confirm_aborted = True
+                return super().future_switch_indexes(
+                    cost_func=cost_func,
+                    depth=depth,
+                    prev_idx=prev_idx,
+                    possible_status=possible_status,
+                )
+            if depth == 0:
+                next_idx = self._next_idx_for_confirmation(
+                    cost_table=cost_func(prev_idx),
+                    prev_idx=prev_idx,
+                )
+                return [next_idx] if next_idx is not None else []
+            left_need, right_need, _, _ = self._confirmation_needs(c_idx)
+            confirm_indexes = []
+            if left_need:
+                confirm_indexes.append(c_idx - 1)
+            if right_need:
+                confirm_indexes.append(c_idx)
+            if not confirm_indexes:
+                next_idx = self._next_idx_for_confirmation(
+                    cost_table=cost_func(prev_idx),
+                    prev_idx=prev_idx,
+                )
+                if next_idx is not None:
+                    confirm_indexes.append(next_idx)
+            return confirm_indexes
 
         indexes = []
         # Include primary revision suggested by Gemini
