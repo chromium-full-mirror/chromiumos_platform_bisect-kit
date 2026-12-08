@@ -705,14 +705,14 @@ class TestBisectAgentInteractions(unittest.TestCase):
                     agent.accumulative_cache_rate, (250 + 600) / (500 + 1200)
                 )
                 assert agent.total_cost is not None
-                self.assertAlmostEqual(agent.total_cost, 0.00039375 + 0.000795)
+                self.assertAlmostEqual(agent.total_cost, 0.0015375 + 0.00309)
                 log_text = '\n'.join(log_ctx.output)
                 self.assertIn(
-                    'calling get_range({}) (I500, T550, C50%, $0.0004, AccT550, AccC50%, Acc$0.0004)',
+                    'calling get_range({}) (I500, T550, C50%, $0.0015, AccT550, AccC50%, Acc$0.0015)',
                     log_text,
                 )
                 self.assertIn(
-                    "calling run_at({'rev_id': '1', 'reason': 'test reason'}) (I1.2k, T1.3k, C50%, $0.0008, AccT1.8k, AccC50%, Acc$0.0012)",
+                    "calling run_at({'rev_id': '1', 'reason': 'test reason'}) (I1.2k, T1.3k, C50%, $0.0031, AccT1.8k, AccC50%, Acc$0.0046)",
                     log_text,
                 )
 
@@ -738,6 +738,15 @@ class TestBisectAgentInteractions(unittest.TestCase):
         self.assertEqual(gemini_util._format_cost(1.5), '$1.50')
 
     def test_estimate_gemini_token_cost(self):
+        cost_4_neon = gemini_util.estimate_gemini_token_cost(
+            'gemini-4-neon',
+            input_tokens=500,
+            cached_tokens=250,
+            output_tokens=50,
+        )
+        assert cost_4_neon is not None
+        self.assertAlmostEqual(cost_4_neon, 0.0015375)
+
         cost_37_flash = gemini_util.estimate_gemini_token_cost(
             'gemini-3.7-flash',
             input_tokens=500,
@@ -1416,7 +1425,7 @@ class TestBisectAgentInteractions(unittest.TestCase):
                     gemini_util._FUNCTIONS_TEMPLATE,
                     gemini_util.FIX_REPLACEMENTS,
                 ),
-                model='gemini-3.7-flash',
+                model='gemini-4-neon',
             )
             self.assertEqual(agent.get_result(), None)
 

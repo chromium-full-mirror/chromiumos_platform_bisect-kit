@@ -31,10 +31,11 @@ GEMINI_API_KEY_SECRET_LOCATION = (
     'https://secretmanager.googleapis.com/'
     'v1/projects/43146777051/secrets/gemini-api-key/versions/latest'
 )
-MODEL_GEMINI_3_7_FLASH = 'gemini-3.7-flash'
-MODEL_DEFAULT = MODEL_GEMINI_3_7_FLASH
+MODEL_GEMINI_4_NEON = 'gemini-4-neon'
+MODEL_DEFAULT = MODEL_GEMINI_4_NEON
 MODEL_PRICING: dict[str, tuple[float, float, float]] = {
     'gemini-3.7-flash': (0.75, 0.075, 3.75),
+    'gemini-4-neon': (3.00, 0.15, 15.00),
 }
 
 _PROMPT_TEMPLATE = (
